@@ -1,0 +1,20 @@
+{
+  "name": "btb-intelligence",
+  "private": true,
+  "packageManager": "yarn@4.6.0",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "yarn workspace @btb/shared build && yarn workspace @btb/api build && yarn workspace @btb/worker build && yarn workspace @btb/web build",
+    "dev:api": "yarn workspace @btb/api dev",
+    "dev:worker": "yarn workspace @btb/worker dev",
+    "dev:web": "yarn workspace @btb/web dev",
+    "lint": "yarn workspace @btb/shared lint && yarn workspace @btb/api lint && yarn workspace @btb/worker lint",
+    "test": "yarn workspace @btb/shared test && yarn workspace @btb/api test && yarn workspace @btb/worker test"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.3"
+  }
+}

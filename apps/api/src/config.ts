@@ -1,0 +1,21 @@
+export const config = {
+  port: Number(process.env.PORT ?? 3000),
+  adminUsername: process.env.ADMIN_USERNAME ?? "admin",
+  adminPassword: process.env.ADMIN_PASSWORD ?? "root",
+  jwtSecret: process.env.JWT_SECRET ?? "local-dev-secret",
+  mongoUri: process.env.MONGO_URI ?? "mongodb://localhost:27017/btb_intelligence",
+  rabbitmqUrl: process.env.RABBITMQ_URL ?? "amqp://localhost:5672",
+  marketAiBaseUrl: process.env.MARKET_AI_BASE_URL ?? process.env.OPENAI_BASE_URL ?? "",
+  marketAiApiKey: process.env.MARKET_AI_API_KEY ?? process.env.OPENAI_API_KEY ?? "",
+  marketAiModel: process.env.MARKET_AI_MODEL ?? "cx/gpt-5.4-mini",
+  defaultTimezone: process.env.DEFAULT_TIMEZONE ?? "Asia/Ho_Chi_Minh",
+  monitorDefaultCadenceMinutes: Number(process.env.MONITOR_DEFAULT_CADENCE_MINUTES ?? 60),
+  monitorDefaultBootstrapVideoLimit: Number(process.env.MONITOR_DEFAULT_BOOTSTRAP_VIDEO_LIMIT ?? 20),
+  monitorDefaultRefreshVideoLimit: Number(process.env.MONITOR_DEFAULT_REFRESH_VIDEO_LIMIT ?? 20),
+  monitorMaxVideosSafetyLimit: Number(process.env.MONITOR_MAX_VIDEOS_SAFETY_LIMIT ?? 1000),
+  monitorCommentRefreshWindowDays: Number(process.env.MONITOR_COMMENT_REFRESH_WINDOW_DAYS ?? 3),
+  monitorMaxSampleCommentsPerVideo: Number(process.env.MONITOR_MAX_SAMPLE_COMMENTS_PER_VIDEO ?? 100),
+  monitorCommentRefreshThreshold: Number(process.env.MONITOR_COMMENT_REFRESH_THRESHOLD ?? 10),
+  monitorCommentRefreshCadenceMinutes: Number(process.env.MONITOR_COMMENT_REFRESH_CADENCE_MINUTES ?? 720),
+  monitorMaxConsecutiveFailures: Number(process.env.MONITOR_MAX_CONSECUTIVE_FAILURES ?? 3)
+};

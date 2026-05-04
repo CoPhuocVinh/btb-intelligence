@@ -1,0 +1,8 @@
+node_modules
+.next
+apps/web/.next
+coverage
+data/profiles
+.DS_Store
+*.tsbuildinfo
+

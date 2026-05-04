@@ -1,0 +1,69 @@
+{
+  "video": "data/videos/tiktok/7632035781472734495.mp4",
+  "fps": 30.0,
+  "estimated_frames": 1858,
+  "estimated_duration_sec": 61.95,
+  "meta": {
+    "plugin": "ffmpeg",
+    "nframes": Infinity,
+    "ffmpeg_version": "7.1 built with Apple clang version 13.1.6 (clang-1316.0.21.2.5)",
+    "codec": "h264",
+    "pix_fmt": "yuv420p(tv, bt709, progressive)",
+    "audio_codec": "aac",
+    "fps": 30.0,
+    "source_size": [
+      720,
+      1280
+    ],
+    "size": [
+      720,
+      1280
+    ],
+    "rotate": 0,
+    "duration": 61.95
+  },
+  "sampled_frames": [
+    {
+      "time_sec": 5.63,
+      "path": ".oneoff_video/output/frames/frame_01_5.63s.jpg"
+    },
+    {
+      "time_sec": 11.26,
+      "path": ".oneoff_video/output/frames/frame_02_11.26s.jpg"
+    },
+    {
+      "time_sec": 16.9,
+      "path": ".oneoff_video/output/frames/frame_03_16.90s.jpg"
+    },
+    {
+      "time_sec": 22.53,
+      "path": ".oneoff_video/output/frames/frame_04_22.53s.jpg"
+    },
+    {
+      "time_sec": 28.16,
+      "path": ".oneoff_video/output/frames/frame_05_28.16s.jpg"
+    },
+    {
+      "time_sec": 33.79,
+      "path": ".oneoff_video/output/frames/frame_06_33.79s.jpg"
+    },
+    {
+      "time_sec": 39.42,
+      "path": ".oneoff_video/output/frames/frame_07_39.42s.jpg"
+    },
+    {
+      "time_sec": 45.05,
+      "path": ".oneoff_video/output/frames/frame_08_45.05s.jpg"
+    },
+    {
+      "time_sec": 50.69,
+      "path": ".oneoff_video/output/frames/frame_09_50.69s.jpg"
+    },
+    {
+      "time_sec": 56.32,
+      "path": ".oneoff_video/output/frames/frame_10_56.32s.jpg"
+    }
+  ],
+  "audio_extracted": true,
+  "audio_path": ".oneoff_video/output/audio.wav"
+}

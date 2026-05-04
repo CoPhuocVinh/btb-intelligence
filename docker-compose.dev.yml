@@ -1,0 +1,54 @@
+services:
+  api:
+    command: yarn workspace @btb/api dev
+    environment:
+      NODE_ENV: development
+      CHOKIDAR_USEPOLLING: "true"
+    volumes:
+      - ./apps:/app/apps
+      - ./packages:/app/packages
+      - ./package.json:/app/package.json:ro
+      - ./yarn.lock:/app/yarn.lock:ro
+      - ./.yarnrc.yml:/app/.yarnrc.yml:ro
+      - ./tsconfig.base.json:/app/tsconfig.base.json:ro
+
+  worker:
+    command: >
+      sh -lc "(while true; do
+      if ! pgrep -x Xvfb >/dev/null 2>&1; then
+      rm -f /tmp/.X99-lock /tmp/.X11-unix/X99;
+      Xvfb :99 -screen 0 1280x1024x24 -nolisten tcp >/tmp/xvfb.log 2>&1 & fi;
+      sleep 5; done) &
+      sleep 1;
+      export DISPLAY=:99;
+      yarn workspace @btb/worker dev"
+    environment:
+      NODE_ENV: development
+      CHOKIDAR_USEPOLLING: "true"
+    volumes:
+      - ./apps:/app/apps
+      - ./packages:/app/packages
+      - ./package.json:/app/package.json:ro
+      - ./yarn.lock:/app/yarn.lock:ro
+      - ./.yarnrc.yml:/app/.yarnrc.yml:ro
+      - ./tsconfig.base.json:/app/tsconfig.base.json:ro
+
+  web:
+    build:
+      context: .
+      dockerfile: docker/web.dev.Dockerfile
+    command: yarn workspace @btb/web dev
+    environment:
+      NODE_ENV: development
+      WATCHPACK_POLLING: "true"
+    volumes:
+      - ./apps:/app/apps
+      - ./packages:/app/packages
+      - ./package.json:/app/package.json:ro
+      - ./yarn.lock:/app/yarn.lock:ro
+      - ./.yarnrc.yml:/app/.yarnrc.yml:ro
+      - ./tsconfig.base.json:/app/tsconfig.base.json:ro
+      - web_next_cache:/app/apps/web/.next
+
+volumes:
+  web_next_cache:

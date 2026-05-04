@@ -1,0 +1,97 @@
+services:
+  mongo:
+    image: mongo:7
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongo_data:/data/db
+
+  rabbitmq:
+    image: rabbitmq:3-management
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+
+  api:
+    build:
+      context: .
+      dockerfile: docker/api.Dockerfile
+    ports:
+      - "3000:3000"
+    environment:
+      APP_NAME: BTB Intelligence
+      ADMIN_USERNAME: admin
+      ADMIN_PASSWORD: root
+      JWT_SECRET: local-dev-secret
+      MONGO_URI: mongodb://mongo:27017/btb_intelligence
+      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672
+      MARKET_AI_BASE_URL: ${MARKET_AI_BASE_URL:-http://host.docker.internal:20128/v1}
+      MARKET_AI_API_KEY: ${MARKET_AI_API_KEY:-}
+      MARKET_AI_MODEL: ${MARKET_AI_MODEL:-cx/gpt-5.4-mini}
+      DEFAULT_TIMEZONE: Asia/Ho_Chi_Minh
+      MONITOR_DEFAULT_CADENCE_MINUTES: 60
+      MONITOR_DEFAULT_BOOTSTRAP_VIDEO_LIMIT: 20
+      MONITOR_DEFAULT_REFRESH_VIDEO_LIMIT: 20
+      MONITOR_MAX_VIDEOS_SAFETY_LIMIT: 1000
+      MONITOR_COMMENT_REFRESH_WINDOW_DAYS: 3
+      MONITOR_MAX_SAMPLE_COMMENTS_PER_VIDEO: 100
+      MONITOR_COMMENT_REFRESH_THRESHOLD: 10
+      MONITOR_COMMENT_REFRESH_CADENCE_MINUTES: 720
+      MONITOR_MAX_CONSECUTIVE_FAILURES: 3
+      PORT: 3000
+    volumes:
+      - ./data/videos:/app/data/videos
+    depends_on:
+      - mongo
+      - rabbitmq
+
+  worker:
+    build:
+      context: .
+      dockerfile: docker/worker.Dockerfile
+    environment:
+      MONGO_URI: mongodb://mongo:27017/btb_intelligence
+      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672
+      CAPTCHA_EXTENSION_PATH: /app/data/vinh-captcha-exts
+      CRAWL_PROFILE_DIR: /app/data/profiles
+      VIDEO_DOWNLOAD_DIR: /app/data/videos
+      CHROME_HEADLESS: "false"
+      DEFAULT_TIMEZONE: Asia/Ho_Chi_Minh
+      MONITOR_DEFAULT_CADENCE_MINUTES: 60
+      MONITOR_DEFAULT_BOOTSTRAP_VIDEO_LIMIT: 20
+      MONITOR_DEFAULT_REFRESH_VIDEO_LIMIT: 20
+      MONITOR_MAX_VIDEOS_SAFETY_LIMIT: 1000
+      MONITOR_SCHEDULER_INTERVAL_SECONDS: 60
+      MONITOR_COMMENT_REFRESH_WINDOW_DAYS: 3
+      MONITOR_MAX_SAMPLE_COMMENTS_PER_VIDEO: 100
+      MONITOR_COMMENT_REFRESH_THRESHOLD: 10
+      MONITOR_COMMENT_REFRESH_CADENCE_MINUTES: 720
+      MONITOR_LOCK_TIMEOUT_MINUTES: 15
+      MONITOR_MAX_CONSECUTIVE_FAILURES: 3
+      VIDEO_SNAPSHOT_RETENTION_DAYS: 30
+      FULL_CRAWL_DOM_PRUNE_ENABLED: "true"
+      OPENAI_API_KEY: ""
+    volumes:
+      - ./data/profiles:/app/data/profiles
+      - ./data/videos:/app/data/videos
+      - ./data/vinh-captcha-exts:/app/data/vinh-captcha-exts
+    depends_on:
+      - mongo
+      - rabbitmq
+
+  web:
+    build:
+      context: .
+      dockerfile: docker/web.Dockerfile
+    ports:
+      - "3001:3001"
+    environment:
+      NEXT_PUBLIC_API_URL: http://localhost:3000
+    depends_on:
+      - api
+
+volumes:
+  mongo_data:
+  rabbitmq_data:
