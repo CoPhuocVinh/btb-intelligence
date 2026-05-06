@@ -6,6 +6,7 @@ import { CrawlMode, CrawlQueueEnvelope, CrawlTaskType, MonitorStatus } from "@bt
 import { config } from "./config";
 import { TikTokCrawlerService } from "./tiktok-crawler.service";
 import { AnalyticsService } from "./analytics.service";
+import { ChannelAnalyticsService } from "./channel-analytics.service";
 import { OrchestrationService } from "./orchestration.service";
 
 const TIKTOK_PROFILE_CRAWL_QUEUE = "tiktok-profile-crawl";
@@ -22,6 +23,7 @@ export class QueueService implements OnModuleInit, OnModuleDestroy {
   constructor(
     @Inject(TikTokCrawlerService) private readonly crawler: TikTokCrawlerService,
     @Inject(AnalyticsService) private readonly analytics: AnalyticsService,
+    @Inject(ChannelAnalyticsService) private readonly channelAnalytics: ChannelAnalyticsService,
     @Inject(OrchestrationService) private readonly orchestration: OrchestrationService,
     @InjectModel("TikTokMonitor") private readonly monitors: Model<any>
   ) {}
@@ -204,6 +206,17 @@ export class QueueService implements OnModuleInit, OnModuleDestroy {
       return this.analytics.processCommentsForVideo(task.awemeId);
     }
 
+    if (task.type === CrawlTaskType.CHANNEL_ANALYTICS) {
+      const force = task.input?.force === true;
+      const result = await this.channelAnalytics.runChannelAnalytics(task.username, force, {
+        runId: task.runId,
+        taskId: task.taskId,
+        attempt: task.attempt
+      });
+      if (result.status === "SKIPPED") return { channelSkipped: 1, reason: result.reason };
+      return { channelAnalyzed: 1 };
+    }
+
     throw new Error(`Unknown task type: ${task.type}`);
   }
 
@@ -329,6 +342,8 @@ export class QueueService implements OnModuleInit, OnModuleDestroy {
   private classifyError(error: any) {
     const reason = error?.message ?? String(error);
     const normalized = reason.toLowerCase();
+    if (normalized.startsWith("channel_analytics_retryable")) return { retryable: true, kind: "channel_analytics_retryable", reason };
+    if (normalized.startsWith("channel_analytics_permanent")) return { retryable: false, kind: "channel_analytics_permanent", reason };
     if (normalized.includes("captcha_blocked")) return { retryable: true, kind: "captcha", reason };
     if (normalized.includes("not found") || normalized.includes("private") || normalized.includes("invalid username")) {
       return { retryable: false, kind: "non_retryable", reason };

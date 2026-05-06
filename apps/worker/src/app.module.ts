@@ -13,7 +13,8 @@ import {
   TikTokSessionSchema,
   TikTokVideoAnalysisSchema,
   TikTokVideoSnapshotSchema,
-  TikTokVideoSchema
+  TikTokVideoSchema,
+  TikTokChannelAnalysisSchema
 } from "./schemas";
 import { BrowserService } from "./browser.service";
 import { CaptchaService } from "./captcha.service";
@@ -25,6 +26,7 @@ import { QueueService } from "./queue.service";
 import { OrchestrationService } from "./orchestration.service";
 import { RunReaperService } from "./run-reaper.service";
 import { MonitorSchedulerService } from "./monitor-scheduler.service";
+import { ChannelAnalyticsService } from "./channel-analytics.service";
 
 @Module({
   imports: [
@@ -41,7 +43,8 @@ import { MonitorSchedulerService } from "./monitor-scheduler.service";
       { name: "TikTokCrawlTask", schema: TikTokCrawlTaskSchema },
       { name: "TikTokMonitor", schema: TikTokMonitorSchema },
       { name: "TikTokVideoSnapshot", schema: TikTokVideoSnapshotSchema },
-      { name: "TikTokSession", schema: TikTokSessionSchema }
+      { name: "TikTokSession", schema: TikTokSessionSchema },
+      { name: "TikTokChannelAnalysis", schema: TikTokChannelAnalysisSchema }
     ])
   ],
   providers: [
@@ -54,6 +57,7 @@ import { MonitorSchedulerService } from "./monitor-scheduler.service";
     OrchestrationService,
     RunReaperService,
     MonitorSchedulerService,
+    ChannelAnalyticsService,
     QueueService
   ]
 })

@@ -8,15 +8,21 @@ import { DashboardShell } from "../dashboard-shell";
 import { apiFetch } from "../../lib/api";
 
 type StrategyData = {
+  status: "READY" | "BUILDING" | "FAILED";
   generatedAt: string;
-  dataQuality: {
+  isStale: boolean;
+  isBuilding?: boolean;
+  dataCoverage: {
     competitors: number;
     videos: number;
+    sampledVideos: number;
     analyzedVideos: number;
     comments: number;
     leadComments: number;
     analysisCoverage: number;
+    warnings: string[];
   };
+  dataQuality?: StrategyData["dataCoverage"];
   marketPosition: {
     totalViews: number;
     leader: StrategyRow | null;
@@ -38,7 +44,7 @@ type StrategyData = {
     confidence: "LOW" | "MEDIUM" | "HIGH";
   };
   aiBrief?: {
-    status: "DISABLED" | "ERROR" | "READY" | "TEXT_READY";
+    status: "DISABLED" | "ERROR" | "READY" | "TEXT_READY" | "NOT_READY" | "PENDING" | "RUNNING" | "COMPLETED" | "FAILED" | "STALE";
     model: string;
     summary?: string;
     strategicAngle?: string;
@@ -48,6 +54,8 @@ type StrategyData = {
     error?: string;
   };
   topVideos: Array<{ awemeId: string; authorUsername?: string; desc: string; playCount: number; engagementRate: number; leads: number; pillar: string }>;
+  hashtags: any[];
+  goldenHours: any[];
 };
 
 type StrategyRow = {
@@ -65,31 +73,43 @@ type StrategyRow = {
 
 export default function StrategyPage() {
   const [data, setData] = useState<StrategyData | null>(null);
-  const [hashtags, setHashtags] = useState<any[]>([]);
-  const [goldenHours, setGoldenHours] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    Promise.all([
-      apiFetch<StrategyData>("/dashboard/strategy"),
-      apiFetch<any[]>("/dashboard/content/hashtags"),
-      apiFetch<any[]>("/dashboard/content/golden-hours")
-    ])
-      .then(([strategy, hashtagRows, goldenRows]) => {
+    let cancelled = false;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Ho_Chi_Minh";
+    const load = () => {
+      apiFetch<StrategyData>(`/dashboard/strategy?days=90&timezone=${encodeURIComponent(timezone)}`)
+      .then((strategy) => {
+        if (cancelled) return;
         setData(strategy);
-        setHashtags(hashtagRows);
-        setGoldenHours(goldenRows);
+        setError(null);
+        if (strategy.status === "BUILDING" && !strategy.recommendedStrategy) {
+          retryTimer = setTimeout(load, 2500);
+        }
       })
-      .catch((err) => setError(err?.message ?? String(err)))
-      .finally(() => setLoading(false));
+      .catch((err) => {
+        if (!cancelled) setError(err?.message ?? String(err));
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    };
+    load();
+    return () => {
+      cancelled = true;
+      if (retryTimer) clearTimeout(retryTimer);
+    };
   }, []);
 
+  const dataQuality = data?.dataCoverage ?? data?.dataQuality;
   const qualityCards = data ? [
-    { label: "Competitors", value: data.dataQuality.competitors, icon: Users },
-    { label: "Videos", value: data.dataQuality.videos, icon: LineChart },
-    { label: "Lead Comments", value: data.dataQuality.leadComments, icon: Target },
-    { label: "Coverage", value: percent(data.dataQuality.analysisCoverage), icon: CheckCircle2 }
+    { label: "Competitors", value: dataQuality?.competitors ?? 0, icon: Users },
+    { label: "Videos", value: dataQuality?.videos ?? 0, icon: LineChart },
+    { label: "Lead Comments", value: dataQuality?.leadComments ?? 0, icon: Target },
+    { label: "Coverage", value: percent(dataQuality?.analysisCoverage ?? 0), icon: CheckCircle2 }
   ] : [];
 
   return (
@@ -111,7 +131,14 @@ export default function StrategyPage() {
         </section>
       )}
 
-      {!loading && data && (
+      {!loading && data && data.status === "BUILDING" && !data.recommendedStrategy && (
+        <section className="card" style={{ display: "flex", alignItems: "center", gap: 12 }}>
+          <Loader2 size={20} className="spin-icon" />
+          <span className="muted">Building strategy snapshot...</span>
+        </section>
+      )}
+
+      {!loading && data && data.recommendedStrategy && (
         <>
           <div className="grid cols-4" style={{ marginBottom: 24 }}>
             {qualityCards.map((card) => {
@@ -129,6 +156,19 @@ export default function StrategyPage() {
               );
             })}
           </div>
+
+          {(data.isStale || data.isBuilding || (dataQuality?.warnings?.length ?? 0) > 0) && (
+            <section className="card" style={{ marginBottom: 24, borderColor: "rgba(251,191,36,0.35)" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 10, color: "var(--warning)" }}>
+                {data.isBuilding ? <Loader2 size={18} className="spin-icon" /> : <AlertTriangle size={18} />}
+                <strong>{data.isBuilding ? "Strategy snapshot is refreshing" : data.isStale ? "Strategy snapshot is stale" : "Data quality warnings"}</strong>
+              </div>
+              <p className="muted" style={{ margin: "8px 0 0" }}>
+                {data.isBuilding ? "Showing the last available snapshot while the latest one is being rebuilt." : `Generated ${data.generatedAt ? new Date(data.generatedAt).toLocaleString() : "recently"}.`}
+                {(dataQuality?.warnings?.length ?? 0) > 0 ? ` Warnings: ${dataQuality?.warnings.join(", ")}.` : ""}
+              </p>
+            </section>
+          )}
 
           <section className="card" style={{ marginBottom: 24 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 16 }}>
@@ -165,30 +205,30 @@ export default function StrategyPage() {
             </div>
           </section>
 
-          {data.dataQuality.analysisCoverage < 0.8 && (
+          {(dataQuality?.analysisCoverage ?? 0) < 0.8 && (
             <section className="card" style={{ marginBottom: 24, borderColor: "rgba(251,191,36,0.35)" }}>
               <div style={{ display: "flex", alignItems: "center", gap: 10, color: "var(--warning)" }}>
                 <AlertTriangle size={18} />
                 <strong>Analysis coverage is low</strong>
               </div>
               <p className="muted" style={{ margin: "8px 0 0" }}>
-                Only {percent(data.dataQuality.analysisCoverage)} of videos have analysis. Run analytics or crawl more complete data before final decisions.
+                Only {percent(dataQuality?.analysisCoverage ?? 0)} of videos have analysis. Run analytics or crawl more complete data before final decisions.
               </p>
             </section>
           )}
 
-          {data.aiBrief && data.aiBrief.status !== "DISABLED" && (
+          {data.aiBrief && !["DISABLED", "NOT_READY"].includes(data.aiBrief.status) && (
             <section className="card" style={{ marginBottom: 24 }}>
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, marginBottom: 16 }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
                   <BrainCircuit size={20} color="var(--accent)" />
                   <h2 style={{ fontSize: 18, margin: 0 }}>AI Strategy Brief</h2>
                 </div>
-                <span className={`badge ${data.aiBrief.status === "ERROR" ? "warning" : "success"}`}>
+                <span className={`badge ${["ERROR", "FAILED", "STALE"].includes(data.aiBrief.status) ? "warning" : "success"}`}>
                   {data.aiBrief.model}
                 </span>
               </div>
-              {data.aiBrief.status === "ERROR" ? (
+              {["ERROR", "FAILED"].includes(data.aiBrief.status) ? (
                 <div style={panelStyle}>
                   <div style={{ display: "flex", alignItems: "center", gap: 10, color: "var(--warning)", marginBottom: 8 }}>
                     <AlertTriangle size={18} />
@@ -360,7 +400,7 @@ export default function StrategyPage() {
               <div className="table-scroll">
                 <table className="table">
                   <thead><tr><th>Hashtag</th><th>Views</th><th>Avg ER</th><th>Leads</th></tr></thead>
-                  <tbody>{hashtags.slice(0, 12).map((item) => (
+                  <tbody>{data.hashtags.slice(0, 12).map((item) => (
                     <tr key={item.key}>
                       <td>{item.label}</td>
                       <td className="mono">{compact(item.views)}</td>
@@ -377,7 +417,7 @@ export default function StrategyPage() {
               <div className="table-scroll">
                 <table className="table">
                   <thead><tr><th>Hour</th><th>Videos</th><th>Avg Views</th><th>Avg ER</th><th>Signal</th></tr></thead>
-                  <tbody>{goldenHours.slice(0, 12).map((item) => (
+                  <tbody>{data.goldenHours.slice(0, 12).map((item) => (
                     <tr key={item.hour}>
                       <td>{item.label}</td>
                       <td>{item.videos}</td>

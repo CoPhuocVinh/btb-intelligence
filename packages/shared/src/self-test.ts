@@ -1,7 +1,11 @@
-import { calcEngagementRate, calculateLeadScore, classifyCommentIntent, CommentIntent, extractServices, parseTikTokCommentList } from "./index";
+import { calcEngagementRate, calcLeadRate, calculateLeadScore, classifyCommentIntent, CommentIntent, extractServices, parseTikTokCommentList } from "./index";
 
 if (calcEngagementRate({ playCount: 100, diggCount: 10, commentCount: 5, shareCount: 5 }) !== 0.2) {
   throw new Error("calcEngagementRate failed");
+}
+
+if (calcLeadRate(4, 20) !== 0.2 || calcLeadRate(4, 0) !== 0) {
+  throw new Error("calcLeadRate failed");
 }
 
 if (classifyCommentIntent("Giá bao nhiêu vậy spa?") !== CommentIntent.PRICE) {

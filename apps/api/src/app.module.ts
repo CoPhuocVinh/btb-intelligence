@@ -16,9 +16,13 @@ import {
   TikTokVideoAnalysisSchema,
   TikTokVideoSnapshotSchema,
   TikTokVideoSchema,
+  TikTokChannelAnalysisSchema,
+  TikTokStrategyAnalysisSchema,
+  TikTokStrategySnapshotSchema,
   UserSchema
 } from "./schemas";
 import { AppController } from "./app.controller";
+import { StrategyAnalyticsService } from "./strategy-analytics.service";
 
 @Module({
   imports: [
@@ -36,10 +40,14 @@ import { AppController } from "./app.controller";
       { name: "TikTokCrawlTask", schema: TikTokCrawlTaskSchema },
       { name: "TikTokMonitor", schema: TikTokMonitorSchema },
       { name: "TikTokVideoSnapshot", schema: TikTokVideoSnapshotSchema },
-      { name: "TikTokSession", schema: TikTokSessionSchema }
+      { name: "TikTokSession", schema: TikTokSessionSchema },
+      { name: "TikTokChannelAnalysis", schema: TikTokChannelAnalysisSchema },
+      { name: "TikTokStrategySnapshot", schema: TikTokStrategySnapshotSchema },
+      { name: "TikTokStrategyAnalysis", schema: TikTokStrategyAnalysisSchema }
     ])
   ],
-  controllers: [AppController]
+  controllers: [AppController],
+  providers: [StrategyAnalyticsService]
 })
 export class AppModule implements OnModuleInit {
   constructor(@InjectModel("User") private readonly users: Model<any>) {}

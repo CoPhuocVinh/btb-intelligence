@@ -2,8 +2,8 @@
 
 import { useParams } from "next/navigation";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { CheckCircle2, Download, ExternalLink, Eye, Heart, Loader2, MessageCircle, Play, RefreshCw, ShieldCheck, TrendingUp, Video, X } from "lucide-react";
-import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
+import { AlertTriangle, BrainCircuit, CheckCircle2, Clock3, Download, ExternalLink, Eye, Hash, Loader2, MessageCircle, Play, RefreshCw, ShieldCheck, Signal, Target, TrendingUp, Video, X } from "lucide-react";
+import { Area, AreaChart, Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { DashboardShell } from "../../dashboard-shell";
 import { API_URL, apiFetch, getToken } from "../../../lib/api";
 import { useToast } from "../../toast-provider";
@@ -35,6 +35,48 @@ type MonitorDetail = {
   baselineAt?: string;
 };
 
+type ProfileIntelligence = {
+  username: string;
+  days: number;
+  timezone: string;
+  benchmark: {
+    activeCompetitors: number;
+    comparedUsernames: string[];
+    videos: number;
+  };
+  dataCoverage: {
+    videos: number;
+    analyzedVideos: number;
+    comments: number;
+    leads: number;
+    latestVideoAt?: string;
+    analysisCoverage: number;
+    warnings: string[];
+  };
+  contentPillars: Array<ProfileInsightRow & { benchmarkAvgER?: number }>;
+  serviceDemand: Array<ProfileInsightRow & { benchmarkRank?: number | null; benchmarkAvgER?: number; benchmarkLeadRate?: number; benchmarkSignal?: string }>;
+  hashtags: Array<{ key: string; label: string; videos: number; views: number; avgEngagementRate: number; leads: number; leadRate: number }>;
+  goldenHours: Array<{ hour: number; label: string; videos: number; avgViews: number; avgEngagementRate: number; leads: number; lowSample: boolean }>;
+  audienceSignals: {
+    leadIntentMix: Array<{ intent: string; label: string; count: number; share: number }>;
+    sentimentMix: Array<{ sentiment: string; count: number; share: number }>;
+    leadScoreBuckets: Array<{ bucket: string; count: number; share: number }>;
+    responseTime: { avgSeconds: number; minSeconds: number; maxSeconds: number; count: number } | null;
+  };
+};
+
+type ProfileInsightRow = {
+  key: string;
+  label: string;
+  videos: number;
+  views: number;
+  shareOfViews: number;
+  avgEngagementRate: number;
+  comments: number;
+  leads: number;
+  leadRate: number;
+};
+
 export default function ProfileDetailPage() {
   const params = useParams<{ username: string }>();
   const username = decodeURIComponent(params.username);
@@ -48,6 +90,10 @@ export default function ProfileDetailPage() {
   const [pendingAction, setPendingAction] = useState<string | null>(null);
   const [monitor, setMonitor] = useState<MonitorDetail | null>(null);
   const [growth, setGrowth] = useState<any | null>(null);
+  const [channelAnalytics, setChannelAnalytics] = useState<any | null>(null);
+  const [profileIntelligence, setProfileIntelligence] = useState<ProfileIntelligence | null>(null);
+  const [channelPending, setChannelPending] = useState(false);
+  const channelPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const actionInFlightRef = useRef(false);
   const toast = useToast();
 
@@ -74,13 +120,17 @@ export default function ProfileDetailPage() {
       apiFetch<ProfileDetail>(`/dashboard/profiles/${username}`),
       apiFetch<any[]>(`/dashboard/profiles/${username}/videos?sort=${sort}`),
       apiFetch<any>(`/dashboard/profiles/${username}/growth?days=30`),
-      apiFetch<MonitorDetail>(`/monitors/${username}`).catch(() => null)
+      apiFetch<ProfileIntelligence>(`/dashboard/profiles/${username}/intelligence?days=90`).catch(() => null),
+      apiFetch<MonitorDetail>(`/monitors/${username}`).catch(() => null),
+      apiFetch<any>(`/dashboard/profiles/${username}/channel-analytics`).catch(() => null)
     ])
-      .then(([profileData, videoData, growthData, monitorData]) => {
+      .then(([profileData, videoData, growthData, intelligenceData, monitorData, channelData]) => {
         setProfile(profileData);
         setVideos(videoData);
         setGrowth(growthData);
+        setProfileIntelligence(intelligenceData);
         setMonitor(monitorData);
+        setChannelAnalytics(channelData);
       })
       .catch((error) => toast.error("Could not load profile", { description: error?.message ?? "Please try again." }))
       .finally(() => setLoading(false));
@@ -230,6 +280,58 @@ export default function ProfileDetailPage() {
     toast.success("Download started", { description: `${awemeId}.mp4 is being saved by the browser.` });
   }
 
+  function stopChannelPoll() {
+    if (channelPollRef.current) { clearInterval(channelPollRef.current); channelPollRef.current = null; }
+  }
+
+  async function generateChannelAnalytics(force = false) {
+    if (!profile) return;
+    setChannelPending(true);
+    stopChannelPoll();
+    try {
+      const result: any = await apiFetch(`/dashboard/profiles/${username}/channel-analytics/run`, {
+        method: "POST",
+        body: JSON.stringify({ force })
+      });
+      if (result.status === "CACHED" && result.analysis) {
+        setChannelAnalytics(result.analysis);
+        setChannelPending(false);
+        toast.success("Analytics already up to date", { description: "No new data to analyze." });
+        return;
+      }
+      toast.success("Channel analytics queued", { description: "AI is analyzing the channel. Results will appear shortly." });
+      // Poll every 5s up to 90s
+      let polls = 0;
+      channelPollRef.current = setInterval(async () => {
+        polls += 1;
+        if (polls > 18) {
+          try {
+            setChannelAnalytics(await apiFetch<any>(`/dashboard/profiles/${username}/channel-analytics`));
+          } catch { /* ignore final poll error */ }
+          stopChannelPoll();
+          setChannelPending(false);
+          return;
+        }
+        try {
+          const fresh = await apiFetch<any>(`/dashboard/profiles/${username}/channel-analytics`);
+          if (fresh?.status === "COMPLETED" || fresh?.status === "FAILED") {
+            setChannelAnalytics(fresh);
+            stopChannelPoll();
+            setChannelPending(false);
+            if (fresh.status === "COMPLETED") toast.success("Channel analytics ready");
+            else toast.error("Channel analytics failed", { description: fresh.error });
+          }
+        } catch { /* ignore poll errors */ }
+      }, 5000);
+    } catch (error: any) {
+      setChannelPending(false);
+      toast.error("Failed to start analytics", { description: error?.message ?? "Please try again." });
+    }
+  }
+
+  // Cleanup poll on unmount
+  useEffect(() => () => stopChannelPoll(), []);
+
   return (
     <DashboardShell title="Profile Detail">
       {loading || !profile ? (
@@ -292,6 +394,17 @@ export default function ProfileDetailPage() {
             <Stat label="Total Views" value={formatNum(profile.crawledStats?.totalViews)} />
             <Stat label="Avg ER" value={percent(profile.crawledStats?.avgEngagementRate)} />
           </div>
+
+          {profile.isCompetitor && (
+            <ChannelAnalyticsBlock
+              data={channelAnalytics}
+              pending={channelPending}
+              onGenerate={() => generateChannelAnalytics(false)}
+              onForceRefresh={() => generateChannelAnalytics(true)}
+            />
+          )}
+
+          <ProfileIntelligenceBlock data={profileIntelligence} username={profile.username} />
 
           <section className="card" style={{ marginBottom: 24 }}>
             <h2 style={{ margin: "0 0 18px" }}>Growth Tracking</h2>
@@ -593,6 +706,261 @@ function GrowthChart({ title, data, areas }: { title: string; data: any[]; areas
   );
 }
 
+function ProfileIntelligenceBlock({ data, username }: { data: ProfileIntelligence | null; username: string }) {
+  if (!data) {
+    return (
+      <section className="card" style={{ marginBottom: 24, padding: 32, textAlign: "center" }}>
+        <Signal size={36} className="muted" style={{ marginBottom: 10 }} />
+        <h2 style={{ fontSize: 20, margin: "0 0 6px" }}>Profile Intelligence</h2>
+        <p className="muted" style={{ margin: 0 }}>Run crawl to collect profile intelligence.</p>
+      </section>
+    );
+  }
+
+  const warnings = data.dataCoverage?.warnings ?? [];
+  const hasVideos = data.dataCoverage.videos > 0;
+  const topPillars = data.contentPillars.slice(0, 6);
+  const topGoldenHours = data.goldenHours.filter((item) => item.videos > 0).slice(0, 12);
+
+  return (
+    <div style={{ marginBottom: 24 }}>
+      <section className="card" style={{ marginBottom: 16 }}>
+        <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 16, flexWrap: "wrap" }}>
+          <div>
+            <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", marginBottom: 8 }}>
+              <Signal size={22} color="var(--accent)" />
+              <h2 style={{ fontSize: 20, margin: 0 }}>Profile Intelligence</h2>
+              <span className="badge accent">@{username}</span>
+              <span className="badge success">Benchmarked against active competitors</span>
+            </div>
+            <p className="muted" style={{ margin: 0 }}>
+              Last {data.days} days · {data.timezone} · {data.benchmark.activeCompetitors} active competitors · {formatNum(data.benchmark.videos)} benchmark videos
+            </p>
+          </div>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "flex-end" }}>
+            <span className="badge neutral">{formatNum(data.dataCoverage.videos)} videos</span>
+            <span className="badge neutral">{formatNum(data.dataCoverage.comments)} comments</span>
+            <span className="badge neutral">{formatNum(data.dataCoverage.leads)} leads</span>
+            {warnings.map((warning) => (
+              <span className="badge warning" key={warning}>{warningLabel(warning)}</span>
+            ))}
+          </div>
+        </div>
+      </section>
+
+      {!hasVideos ? (
+        <section className="card" style={{ padding: 40, textAlign: "center" }}>
+          <Video size={40} className="muted" style={{ marginBottom: 12 }} />
+          <h3 style={{ margin: "0 0 8px" }}>No videos for intelligence yet</h3>
+          <p className="muted" style={{ margin: 0 }}>Run crawl to collect profile intelligence.</p>
+        </section>
+      ) : (
+        <>
+          <section className="card" style={{ marginBottom: 16 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 18 }}>
+              <Target size={20} color="var(--accent)" />
+              <h3 style={{ fontSize: 18, margin: 0 }}>Content Pillars</h3>
+              {data.dataCoverage.analysisCoverage < 0.8 && <span className="badge warning">LOW COVERAGE</span>}
+            </div>
+            {topPillars.length ? (
+              <div className="grid cols-2">
+                <div style={{ height: 260 }}>
+                  <ResponsiveContainer width="100%" height="100%">
+                    <BarChart data={topPillars} margin={{ left: -20, right: 12, top: 8, bottom: 0 }}>
+                      <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.06)" vertical={false} />
+                      <XAxis dataKey="label" stroke="var(--muted)" fontSize={12} tickLine={false} axisLine={false} />
+                      <YAxis stroke="var(--muted)" fontSize={12} tickLine={false} axisLine={false} tickFormatter={formatNum} />
+                      <Tooltip contentStyle={tooltipStyle} formatter={(value) => formatNum(Number(value ?? 0))} />
+                      <Bar dataKey="views" fill="#10B981" radius={[6, 6, 0, 0]} />
+                    </BarChart>
+                  </ResponsiveContainer>
+                </div>
+                <div className="table-scroll">
+                  <table className="table">
+                    <thead><tr><th>Pillar</th><th>Views</th><th>Avg ER</th><th>Market ER</th><th>Leads</th></tr></thead>
+                    <tbody>{data.contentPillars.slice(0, 8).map((item) => (
+                      <tr key={item.key}>
+                        <td>{item.label}</td>
+                        <td className="mono">{formatNum(item.views)}</td>
+                        <td>{percent(item.avgEngagementRate)}</td>
+                        <td>{percent(item.benchmarkAvgER)}</td>
+                        <td>{item.leads}</td>
+                      </tr>
+                    ))}</tbody>
+                  </table>
+                </div>
+              </div>
+            ) : (
+              <p className="muted" style={{ margin: 0 }}>No video analysis yet. Run analytics to classify content pillars.</p>
+            )}
+          </section>
+
+          <section className="card" style={{ marginBottom: 16 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 18 }}>
+              <TrendingUp size={20} color="var(--accent)" />
+              <h3 style={{ fontSize: 18, margin: 0 }}>Service Demand</h3>
+            </div>
+            {data.serviceDemand.length ? (
+              <div className="table-scroll">
+                <table className="table">
+                  <thead><tr><th>Service</th><th>Views</th><th>Avg ER</th><th>Market ER</th><th>Lead Rate</th><th>Market Rank</th><th>Signal</th></tr></thead>
+                  <tbody>{data.serviceDemand.slice(0, 12).map((item) => (
+                    <tr key={item.key}>
+                      <td>{item.label}</td>
+                      <td className="mono">{formatNum(item.views)}</td>
+                      <td>{percent(item.avgEngagementRate)}</td>
+                      <td>{percent(item.benchmarkAvgER)}</td>
+                      <td>{percent(item.leadRate)}</td>
+                      <td>{item.benchmarkRank ? `#${item.benchmarkRank}` : "N/A"}</td>
+                      <td><span className={`badge ${item.benchmarkSignal === "ABOVE_MARKET" ? "success" : item.benchmarkSignal === "BELOW_MARKET" ? "warning" : "neutral"}`}>{signalLabel(item.benchmarkSignal)}</span></td>
+                    </tr>
+                  ))}</tbody>
+                </table>
+              </div>
+            ) : (
+              <p className="muted" style={{ margin: 0 }}>No service demand detected yet.</p>
+            )}
+          </section>
+
+          <section className="card" style={{ marginBottom: 16 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 18 }}>
+              <MessageCircle size={20} color="var(--accent)" />
+              <h3 style={{ fontSize: 18, margin: 0 }}>Audience Signals</h3>
+              {data.dataCoverage.comments < 30 && <span className="badge warning">LOW COMMENT SAMPLE</span>}
+            </div>
+            {data.dataCoverage.comments > 0 ? (
+              <div className="grid cols-3">
+                <AudiencePanel title="Lead Intent" rows={data.audienceSignals.leadIntentMix.map((item) => ({ label: item.label, value: item.count, share: item.share }))} empty="No lead comments yet." />
+                <AudiencePanel title="Sentiment Mix" rows={data.audienceSignals.sentimentMix.map((item) => ({ label: item.sentiment, value: item.count, share: item.share }))} empty="No sentiment signals yet." />
+                <AudiencePanel title="Lead Score" rows={scoreRows(data.audienceSignals.leadScoreBuckets)} empty="No scored leads yet." />
+              </div>
+            ) : (
+              <p className="muted" style={{ margin: 0 }}>No comments crawled yet.</p>
+            )}
+            <div style={{ marginTop: 18, color: "var(--muted)", fontSize: 13 }}>
+              {data.audienceSignals.responseTime
+                ? `Author reply data: ${formatDuration(data.audienceSignals.responseTime.avgSeconds)} avg across ${data.audienceSignals.responseTime.count} replied leads.`
+                : "Author response-time data is not available yet."}
+            </div>
+          </section>
+
+          <section className="card" style={{ marginBottom: 16 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 18 }}>
+              <Hash size={20} color="var(--accent)" />
+              <h3 style={{ fontSize: 18, margin: 0 }}>Hashtag Analytics</h3>
+            </div>
+            {data.hashtags.length ? (
+              <div className="table-scroll">
+                <table className="table">
+                  <thead><tr><th>Hashtag</th><th>Videos</th><th>Views</th><th>Avg ER</th><th>Leads</th><th>Lead Rate</th></tr></thead>
+                  <tbody>{data.hashtags.slice(0, 14).map((item) => (
+                    <tr key={item.key}>
+                      <td>{item.label}</td>
+                      <td>{item.videos}</td>
+                      <td className="mono">{formatNum(item.views)}</td>
+                      <td>{percent(item.avgEngagementRate)}</td>
+                      <td>{item.leads}</td>
+                      <td>{percent(item.leadRate)}</td>
+                    </tr>
+                  ))}</tbody>
+                </table>
+              </div>
+            ) : (
+              <p className="muted" style={{ margin: 0 }}>No hashtags detected in crawled videos.</p>
+            )}
+          </section>
+
+          <section className="card">
+            <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 18 }}>
+              <Clock3 size={20} color="var(--accent)" />
+              <h3 style={{ fontSize: 18, margin: 0 }}>Golden Hour</h3>
+              {warnings.includes("LOW_GOLDEN_HOUR_SAMPLE") && <span className="badge warning">LOW SAMPLE</span>}
+            </div>
+            {topGoldenHours.length ? (
+              <div className="table-scroll">
+                <table className="table">
+                  <thead><tr><th>Hour</th><th>Videos</th><th>Avg Views</th><th>Avg ER</th><th>Leads</th><th>Signal</th></tr></thead>
+                  <tbody>{topGoldenHours.map((item) => (
+                    <tr key={item.hour}>
+                      <td>{item.label}</td>
+                      <td>{item.videos}</td>
+                      <td className="mono">{formatNum(item.avgViews)}</td>
+                      <td>{percent(item.avgEngagementRate)}</td>
+                      <td>{item.leads}</td>
+                      <td><span className={`badge ${item.lowSample ? "warning" : "success"}`}>{item.lowSample ? "LOW SAMPLE" : "RELIABLE"}</span></td>
+                    </tr>
+                  ))}</tbody>
+                </table>
+              </div>
+            ) : (
+              <p className="muted" style={{ margin: 0 }}>No publish-time data available yet.</p>
+            )}
+          </section>
+        </>
+      )}
+    </div>
+  );
+}
+
+function AudiencePanel({ title, rows, empty }: { title: string; rows: Array<{ label: string; value: number; share: number }>; empty: string }) {
+  return (
+    <div>
+      <div className="metric" style={{ marginBottom: 12 }}>{title}</div>
+      {rows.length ? (
+        <div style={{ display: "grid", gap: 10 }}>
+          {rows.map((item) => <ProfileMeter key={item.label} label={item.label} value={item.value} share={item.share} />)}
+        </div>
+      ) : (
+        <div className="muted" style={{ border: "1px dashed var(--panel-border)", borderRadius: 12, padding: 16, textAlign: "center" }}>{empty}</div>
+      )}
+    </div>
+  );
+}
+
+function ProfileMeter({ label, value, share }: { label: string; value: number; share: number }) {
+  return (
+    <div>
+      <div style={{ display: "flex", justifyContent: "space-between", gap: 12, marginBottom: 6 }}>
+        <span>{label}</span>
+        <span className="mono muted">{value} / {percent(share)}</span>
+      </div>
+      <div className="progress-line"><i style={{ width: `${Math.min(100, share * 100)}%` }} /></div>
+    </div>
+  );
+}
+
+function scoreRows(rows: ProfileIntelligence["audienceSignals"]["leadScoreBuckets"]) {
+  const labelByBucket: Record<string, string> = { HOT: "Hot 70-100", WARM: "Warm 40-69", COLD: "Cold 0-39" };
+  return ["HOT", "WARM", "COLD"].map((bucket) => {
+    const row = rows.find((item) => item.bucket === bucket);
+    return { label: labelByBucket[bucket], value: row?.count ?? 0, share: row?.share ?? 0 };
+  }).filter((item) => item.value > 0);
+}
+
+function warningLabel(value: string) {
+  const labels: Record<string, string> = {
+    LOW_VIDEO_SAMPLE: "LOW VIDEO SAMPLE",
+    LOW_COMMENT_SAMPLE: "LOW COMMENT SAMPLE",
+    LOW_ANALYSIS_COVERAGE: "LOW ANALYSIS COVERAGE",
+    LOW_GOLDEN_HOUR_SAMPLE: "LOW GOLDEN HOUR SAMPLE"
+  };
+  return labels[value] ?? value;
+}
+
+function signalLabel(value?: string) {
+  if (value === "ABOVE_MARKET") return "ABOVE MARKET";
+  if (value === "BELOW_MARKET") return "BELOW MARKET";
+  return "NO MARKET DATA";
+}
+
+function formatDuration(seconds?: number) {
+  const value = Number(seconds ?? 0);
+  if (!Number.isFinite(value) || value <= 0) return "0s";
+  if (value < 60) return `${Math.round(value)}s`;
+  if (value < 3600) return `${Math.round(value / 60)}m`;
+  return `${(value / 3600).toFixed(1)}h`;
+}
+
 function formatNum(value?: number) {
   const number = Number(value ?? 0);
   if (number >= 1000000) return `${(number / 1000000).toFixed(1)}M`;
@@ -602,4 +970,212 @@ function formatNum(value?: number) {
 
 function percent(value?: number) {
   return `${(Number(value ?? 0) * 100).toFixed(1)}%`;
+}
+
+const tooltipStyle = {
+  backgroundColor: "rgba(15, 23, 42, 0.94)",
+  border: "1px solid var(--panel-border)",
+  borderRadius: 8,
+  color: "var(--ink)"
+};
+
+function ChannelAnalyticsBlock({
+  data,
+  pending,
+  onGenerate,
+  onForceRefresh
+}: {
+  data: any | null;
+  pending: boolean;
+  onGenerate: () => void;
+  onForceRefresh: () => void;
+}) {
+  const status = data?.status;
+  const isReady = status === "COMPLETED";
+  const isFailed = status === "FAILED";
+  const isRunning = status === "RUNNING" || status === "PENDING" || pending;
+  const runningLabel = status === "PENDING" && !pending ? "Queued" : status === "RUNNING" || pending ? "Analyzing..." : "Queued";
+  const isStale = data?.isStale === true;
+  const hasData = isReady && data?.summary;
+
+  const timeAgo = (date?: string) => {
+    if (!date) return "";
+    const ms = Date.now() - new Date(date).getTime();
+    if (ms < 60_000) return "just now";
+    if (ms < 3600_000) return `${Math.floor(ms / 60_000)}m ago`;
+    if (ms < 86400_000) return `${Math.floor(ms / 3600_000)}h ago`;
+    return `${Math.floor(ms / 86400_000)}d ago`;
+  };
+
+  return (
+    <section className="card" style={{ marginBottom: 24 }}>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, marginBottom: hasData ? 20 : 0, flexWrap: "wrap" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+          <BrainCircuit size={22} color="var(--accent)" />
+          <h2 style={{ fontSize: 20, margin: 0 }}>Channel Analytics</h2>
+          {isStale && <span className="badge warning" style={{ fontSize: 11 }}>STALE</span>}
+          {hasData && data?.confidence && (
+            <span className={`badge ${data.confidence === "HIGH" ? "success" : data.confidence === "MEDIUM" ? "accent" : "warning"}`}>
+              {data.confidence}
+            </span>
+          )}
+        </div>
+        <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+          {hasData && (
+            <span className="muted" style={{ fontSize: 12 }}>
+              {data.model} · {timeAgo(data.generatedAt)}
+            </span>
+          )}
+          {isRunning ? (
+            <button className="button secondary" disabled>
+              <Loader2 size={16} className="spin-icon" /> {runningLabel}
+            </button>
+          ) : hasData ? (
+            <button className="button secondary" onClick={isStale ? onGenerate : onForceRefresh}>
+              <RefreshCw size={16} /> {isStale ? "Update Analytics" : "Force Refresh"}
+            </button>
+          ) : (
+            <button className="button cta" onClick={onGenerate}>
+              <BrainCircuit size={16} /> Generate Analytics
+            </button>
+          )}
+        </div>
+      </div>
+
+      {isRunning && !hasData && (
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 12, padding: 48, color: "var(--muted)" }}>
+          <Loader2 size={22} className="spin-icon" />
+          <span>{status === "PENDING" && !pending ? "Channel analytics is queued." : "AI is analyzing channel data. This may take up to 60 seconds..."}</span>
+        </div>
+      )}
+
+      {isFailed && !hasData && (
+        <div style={{ display: "flex", alignItems: "center", gap: 10, padding: "16px 0", color: "var(--warning)" }}>
+          <AlertTriangle size={18} />
+          <span>Analytics failed: {data?.error ?? "Unknown error"}. Try generating again.</span>
+        </div>
+      )}
+
+      {!hasData && !isRunning && !isFailed && (
+        <div style={{ textAlign: "center", padding: "32px 0", color: "var(--muted)" }}>
+          <BrainCircuit size={40} style={{ marginBottom: 12, opacity: 0.4 }} />
+          <p style={{ margin: "0 0 6px" }}>No channel analytics yet</p>
+          <p style={{ margin: 0, fontSize: 13 }}>Generate AI-powered insights about this competitor&apos;s content strategy, audience quality, and opportunities.</p>
+        </div>
+      )}
+
+      {hasData && (
+        <>
+          <div className="grid cols-4" style={{ marginBottom: 20 }}>
+            <ScoreBar label="Audience Quality" score={data.audienceQualityScore} hint={data.audienceQuality} />
+            <ScoreBar label="Trend Potential" score={data.trendPotentialScore} hint={data.trendPotential} />
+            <ScoreBar label="Lead Quality" score={data.leadQualityScore} hint={data.leadQuality} />
+            <ScoreBar label="Content Clarity" score={data.contentClarityScore} hint={data.contentClarity} />
+          </div>
+
+          <div style={{ background: "rgba(255,255,255,.035)", border: "1px solid var(--panel-border)", borderRadius: 12, padding: 16, marginBottom: 20, lineHeight: 1.6 }}>
+            <div className="metric" style={{ marginBottom: 8 }}>Positioning</div>
+            <p style={{ margin: 0 }}>{data.positioning}</p>
+          </div>
+
+          <div style={{ background: "rgba(255,255,255,.035)", border: "1px solid var(--panel-border)", borderRadius: 12, padding: 16, marginBottom: 20, lineHeight: 1.6 }}>
+            <div className="metric" style={{ marginBottom: 8 }}>Summary</div>
+            <p style={{ margin: 0 }}>{data.summary}</p>
+          </div>
+
+          {data.competitiveThreatLevel && (
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 8, marginBottom: 20 }}>
+              <span className="muted" style={{ fontSize: 13 }}>Competitive Threat:</span>
+              <span className={`badge ${data.competitiveThreatLevel === "HIGH" ? "warning" : data.competitiveThreatLevel === "MEDIUM" ? "accent" : "success"}`}>
+                {data.competitiveThreatLevel}
+              </span>
+            </div>
+          )}
+
+          <div className="grid cols-2" style={{ marginBottom: 20 }}>
+            <InsightList title="Content Strengths" items={data.contentStrengths} icon="success" />
+            <InsightList title="Content Weaknesses" items={data.contentWeaknesses} icon="warning" />
+          </div>
+
+          <div className="grid cols-2" style={{ marginBottom: 20 }}>
+            <InsightList title="Things To Copy" items={data.thingsToCopy} icon="accent" />
+            <InsightList title="Things To Avoid" items={data.thingsToAvoid} icon="danger" />
+          </div>
+
+          {(data.serviceOpportunities?.length > 0 || data.leadQualityInsights?.length > 0) && (
+            <div className="grid cols-2" style={{ marginBottom: 20 }}>
+              <InsightList title="Service Opportunities" items={data.serviceOpportunities} icon="accent" />
+              <InsightList title="Lead Quality Insights" items={data.leadQualityInsights} icon="success" />
+            </div>
+          )}
+
+          {data.recommendedStrategy && (
+            <div style={{ background: "rgba(99,102,241,.08)", border: "1px solid rgba(99,102,241,.25)", borderRadius: 12, padding: 16, marginBottom: 20, lineHeight: 1.6 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 10 }}>
+                <Target size={18} color="var(--accent)" />
+                <div className="metric">Recommended Strategy</div>
+              </div>
+              <p style={{ margin: 0 }}>{data.recommendedStrategy}</p>
+            </div>
+          )}
+
+          {data.nextActions?.length > 0 && (
+            <div>
+              <div className="metric" style={{ marginBottom: 12 }}>Next Actions</div>
+              <div style={{ display: "grid", gap: 10 }}>
+                {data.nextActions.map((action: string, index: number) => (
+                  <div key={index} style={{ display: "flex", alignItems: "flex-start", gap: 10, lineHeight: 1.5 }}>
+                    <Target size={16} color="var(--success)" style={{ flexShrink: 0, marginTop: 3 }} />
+                    <span>{action}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </>
+      )}
+    </section>
+  );
+}
+
+function ScoreBar({ label, score, hint }: { label: string; score?: number; hint?: string }) {
+  const value = Number(score ?? 0);
+  const color = value >= 70 ? "#10B981" : value >= 40 ? "#FBBF24" : "#F43F5E";
+  return (
+    <div style={{ background: "rgba(255,255,255,.035)", border: "1px solid var(--panel-border)", borderRadius: 12, padding: 14 }}>
+      <div className="metric" style={{ marginBottom: 8, fontSize: 12 }}>{label}</div>
+      <div style={{ display: "flex", alignItems: "baseline", gap: 6, marginBottom: 8 }}>
+        <span style={{ fontSize: 28, fontWeight: 700, color }}>{value}</span>
+        <span className="muted" style={{ fontSize: 13 }}>/100</span>
+      </div>
+      <div style={{ height: 6, background: "rgba(255,255,255,.08)", borderRadius: 3, overflow: "hidden" }}>
+        <div style={{ height: "100%", width: `${Math.min(100, value)}%`, background: color, borderRadius: 3, transition: "width 0.6s ease" }} />
+      </div>
+      {hint && <div className="muted" style={{ fontSize: 12, marginTop: 8, lineHeight: 1.4 }}>{hint}</div>}
+    </div>
+  );
+}
+
+function InsightList({ title, items, icon }: { title: string; items?: string[]; icon: string }) {
+  const colors: Record<string, string> = {
+    success: "var(--success)",
+    warning: "var(--warning)",
+    accent: "var(--accent)",
+    danger: "#F43F5E"
+  };
+  const bulletColor = colors[icon] ?? "var(--muted)";
+  if (!items?.length) return null;
+  return (
+    <div style={{ background: "rgba(255,255,255,.035)", border: "1px solid var(--panel-border)", borderRadius: 12, padding: 16 }}>
+      <div className="metric" style={{ marginBottom: 12 }}>{title}</div>
+      <div style={{ display: "grid", gap: 8 }}>
+        {items.map((item, index) => (
+          <div key={index} style={{ display: "flex", alignItems: "flex-start", gap: 8, lineHeight: 1.5, fontSize: 14 }}>
+            <span style={{ color: bulletColor, fontSize: 18, lineHeight: 1, flexShrink: 0 }}>•</span>
+            <span>{item}</span>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
 }

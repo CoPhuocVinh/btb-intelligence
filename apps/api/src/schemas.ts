@@ -272,3 +272,92 @@ export const TikTokSessionSchema = new Schema({
   proxyUrlMasked: String,
   updatedAt: { type: Date, default: Date.now }
 });
+
+export const TikTokChannelAnalysisSchema = new Schema({
+  username: { type: String, required: true, unique: true, index: true },
+  status: { type: String, required: true, index: true },
+
+  // AI output — structured JSON fields
+  summary: String,
+  positioning: String,
+  audienceQuality: String,
+  audienceQualityScore: Number,
+  trendPotential: String,
+  trendPotentialScore: Number,
+  leadQuality: String,
+  leadQualityScore: Number,
+  contentClarity: String,
+  contentClarityScore: Number,
+  competitiveThreatLevel: String,
+  contentStrengths: [String],
+  contentWeaknesses: [String],
+  serviceOpportunities: [String],
+  leadQualityInsights: [String],
+  thingsToCopy: [String],
+  thingsToAvoid: [String],
+  nextActions: [String],
+  recommendedStrategy: String,
+
+  // Metadata
+  confidence: String,
+  dataCoverage: Schema.Types.Mixed,
+  inputFingerprint: String,
+  promptVersion: String,
+  model: String,
+  error: String,
+  requestRunId: String,
+  requestTaskId: String,
+  queuedAt: Date,
+  startedAt: Date,
+  finishedAt: Date,
+  attempt: Number,
+  lastErrorKind: String,
+  generatedAt: Date,
+  staleReason: String,
+  createdAt: { type: Date, default: Date.now },
+  updatedAt: { type: Date, default: Date.now }
+});
+
+export const TikTokStrategySnapshotSchema = new Schema({
+  scopeType: { type: String, required: true, index: true },
+  scopeKey: { type: String, required: true, index: true },
+  days: { type: Number, required: true, index: true },
+  timezone: { type: String, required: true, index: true },
+  inputFingerprint: { type: String, index: true },
+  algorithmVersion: String,
+  status: { type: String, required: true, index: true },
+  payload: Schema.Types.Mixed,
+  dataCoverage: Schema.Types.Mixed,
+  error: String,
+  buildStartedAt: Date,
+  generatedAt: Date,
+  createdAt: { type: Date, default: Date.now },
+  updatedAt: { type: Date, default: Date.now }
+});
+TikTokStrategySnapshotSchema.index({ scopeType: 1, scopeKey: 1, days: 1, timezone: 1 }, { unique: true });
+TikTokStrategySnapshotSchema.index({ status: 1, updatedAt: -1 });
+
+export const TikTokStrategyAnalysisSchema = new Schema({
+  scopeType: { type: String, required: true, index: true },
+  scopeKey: { type: String, required: true, index: true },
+  days: { type: Number, required: true, index: true },
+  timezone: { type: String, required: true, index: true },
+  status: { type: String, required: true, index: true },
+  inputFingerprint: { type: String, index: true },
+  promptVersion: String,
+  model: String,
+  summary: String,
+  strategicAngle: String,
+  actions: [String],
+  risks: [String],
+  confidence: String,
+  error: String,
+  queuedAt: Date,
+  startedAt: Date,
+  finishedAt: Date,
+  generatedAt: Date,
+  createdAt: { type: Date, default: Date.now },
+  updatedAt: { type: Date, default: Date.now }
+});
+TikTokStrategyAnalysisSchema.index({ scopeType: 1, scopeKey: 1, days: 1, timezone: 1 }, { unique: true });
+TikTokStrategyAnalysisSchema.index({ status: 1, updatedAt: -1 });

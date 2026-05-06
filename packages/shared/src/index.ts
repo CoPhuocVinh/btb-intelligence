@@ -66,7 +66,8 @@ export enum CrawlTaskType {
   VIDEO_COMMENTS = "VIDEO_COMMENTS",
   VIDEO_DOWNLOAD = "VIDEO_DOWNLOAD",
   VIDEO_ANALYTICS = "VIDEO_ANALYTICS",
-  COMMENT_ANALYTICS_BATCH = "COMMENT_ANALYTICS_BATCH"
+  COMMENT_ANALYTICS_BATCH = "COMMENT_ANALYTICS_BATCH",
+  CHANNEL_ANALYTICS = "CHANNEL_ANALYTICS"
 }
 
 export enum CrawlMode {
@@ -97,6 +98,15 @@ export enum SessionStatus {
   STALE = "STALE",
   BLOCKED = "BLOCKED"
 }
+
+export enum ChannelAnalyticsStatus {
+  PENDING = "PENDING",
+  RUNNING = "RUNNING",
+  COMPLETED = "COMPLETED",
+  FAILED = "FAILED"
+}
+
+export const CHANNEL_ANALYTICS_PROMPT_VERSION = "v1";
 
 export type TikTokProfile = {
   username: string;

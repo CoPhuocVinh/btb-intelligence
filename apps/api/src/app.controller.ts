@@ -1,13 +1,15 @@
-import { BadRequestException, Body, Controller, Get, NotFoundException, Param, Patch, Post, Query, Req, UseGuards, UnauthorizedException, Res } from "@nestjs/common";
+import { BadRequestException, Body, Controller, Get, Inject, NotFoundException, Param, Patch, Post, Query, Req, UseGuards, UnauthorizedException, Res } from "@nestjs/common";
 import { InjectModel } from "@nestjs/mongoose";
 import { Model, Types } from "mongoose";
-import { randomUUID } from "node:crypto";
+import { randomUUID, createHash } from "node:crypto";
 import { createReadStream, existsSync, statSync } from "node:fs";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import {
   buildCrawlTaskId,
   calcLeadRate,
+  ChannelAnalyticsStatus,
+  CHANNEL_ANALYTICS_PROMPT_VERSION,
   CrawlMode,
   CrawlRunStatus,
   CrawlTaskStatus,
@@ -19,6 +21,7 @@ import {
 import { JwtAuthGuard } from "./auth.guard";
 import { config } from "./config";
 import { publishTaskMessage, queueNameForTask } from "./queue";
+import { StrategyAnalyticsService } from "./strategy-analytics.service";
 
 type StrategyBucket = {
   key: string;
@@ -46,7 +49,10 @@ export class AppController {
     @InjectModel("TikTokCrawlRun") private readonly crawlRuns: Model<any>,
     @InjectModel("TikTokCrawlTask") private readonly crawlTasks: Model<any>,
     @InjectModel("TikTokMonitor") private readonly monitors: Model<any>,
-    @InjectModel("TikTokVideoSnapshot") private readonly videoSnapshots: Model<any>
+    @InjectModel("TikTokVideoSnapshot") private readonly videoSnapshots: Model<any>,
+    @InjectModel("TikTokChannelAnalysis") private readonly channelAnalyses: Model<any>,
+    @Inject(StrategyAnalyticsService)
+    private readonly strategyAnalytics: StrategyAnalyticsService
   ) {}
 
   @Post("auth/login")
@@ -686,6 +692,133 @@ export class AppController {
   }
 
   @UseGuards(JwtAuthGuard)
+  @Get("dashboard/profiles/:username/channel-analytics")
+  async channelAnalytics(@Param("username") username: string) {
+    const normalized = normalizeTikTokUsername(username);
+    const competitor = await this.competitors.findOne({ username: normalized, active: true }).lean();
+    if (!competitor) return { status: "NOT_COMPETITOR" };
+    const analysis: any = await this.channelAnalyses.findOne({ username: normalized }).lean();
+    if (!analysis) return { status: "NOT_READY" };
+    const currentFingerprint = await this.computeChannelFingerprint(normalized);
+    const isStale = analysis.inputFingerprint !== currentFingerprint;
+    return {
+      ...analysis,
+      _id: String(analysis._id),
+      isStale,
+      staleReason: isStale ? "New data available since last analysis" : undefined
+    };
+  }
+
+  @UseGuards(JwtAuthGuard)
+  @Post("dashboard/profiles/:username/channel-analytics/run")
+  async runChannelAnalytics(@Param("username") username: string, @Body() body: { force?: boolean }) {
+    const normalized = normalizeTikTokUsername(username);
+    const competitor = await this.competitors.findOne({ username: normalized, active: true }).lean();
+    if (!competitor) throw new BadRequestException("Profile must be an active competitor");
+    const currentFingerprint = await this.computeChannelFingerprint(normalized);
+    if (!body.force) {
+      const existing: any = await this.channelAnalyses.findOne({ username: normalized }).lean();
+      if (existing?.inputFingerprint === currentFingerprint && existing?.status === ChannelAnalyticsStatus.COMPLETED) {
+        return { status: "CACHED", analysis: { ...existing, _id: String(existing._id) } };
+      }
+      if (
+        existing?.inputFingerprint === currentFingerprint &&
+        [ChannelAnalyticsStatus.PENDING, ChannelAnalyticsStatus.RUNNING].includes(existing.status) &&
+        existing.requestRunId &&
+        existing.requestTaskId
+      ) {
+        return {
+          status: existing.status,
+          alreadyQueued: true,
+          runId: existing.requestRunId,
+          taskId: existing.requestTaskId
+        };
+      }
+    }
+    const runId = randomUUID();
+    const taskId = await buildCrawlTaskId({ runId, type: CrawlTaskType.CHANNEL_ANALYTICS, username: normalized });
+    const now = new Date();
+    const input = { username: normalized, force: body.force === true };
+    await this.crawlRuns.create({
+      runId,
+      username: normalized,
+      status: CrawlRunStatus.PENDING,
+      input,
+      progress: this.emptyProgress({ analytics: 1 }),
+      createdAt: now,
+      updatedAt: now,
+      expireAt: this.daysFromNow(90)
+    });
+    await this.crawlTasks.create({
+      taskId,
+      runId,
+      username: normalized,
+      type: CrawlTaskType.CHANNEL_ANALYTICS,
+      status: CrawlTaskStatus.PENDING,
+      input,
+      attempt: 0,
+      maxAttempts: 3,
+      createdAt: now,
+      updatedAt: now,
+      expireAt: this.daysFromNow(30)
+    });
+    await this.channelAnalyses.findOneAndUpdate(
+      { username: normalized },
+      {
+        $set: {
+          status: ChannelAnalyticsStatus.PENDING,
+          inputFingerprint: currentFingerprint,
+          promptVersion: CHANNEL_ANALYTICS_PROMPT_VERSION,
+          requestRunId: runId,
+          requestTaskId: taskId,
+          queuedAt: now,
+          attempt: 0,
+          updatedAt: now
+        },
+        $unset: { startedAt: "", finishedAt: "", error: "", lastErrorKind: "" },
+        $setOnInsert: { createdAt: now }
+      },
+      { upsert: true }
+    );
+    try {
+      await this.markTaskQueuedAndPublish({
+        runId,
+        taskId,
+        type: CrawlTaskType.CHANNEL_ANALYTICS,
+        username: normalized,
+        input,
+        maxAttempts: 3
+      });
+    } catch (error: any) {
+      const message = error?.message ?? String(error);
+      await Promise.all([
+        this.crawlTasks.updateOne(
+          { taskId },
+          { $set: { status: CrawlTaskStatus.FAILED, error: message, retryReason: "publish_failed", finishedAt: new Date(), updatedAt: new Date() } }
+        ),
+        this.crawlRuns.updateOne(
+          { runId },
+          { $set: { status: CrawlRunStatus.FAILED, error: message, finishedAt: new Date(), updatedAt: new Date() } }
+        ),
+        this.channelAnalyses.updateOne(
+          { username: normalized, requestRunId: runId },
+          {
+            $set: {
+              status: ChannelAnalyticsStatus.FAILED,
+              error: message,
+              lastErrorKind: "publish_failed",
+              finishedAt: new Date(),
+              updatedAt: new Date()
+            }
+          }
+        )
+      ]);
+      throw error;
+    }
+    return { status: "QUEUED", username: normalized, runId, taskId };
+  }
+
+  @UseGuards(JwtAuthGuard)
   @Get("dashboard/comments/:rootCommentId/replies")
   async dashboardCommentReplies(@Param("rootCommentId") rootCommentId: string, @Query("cursor") cursor?: string, @Query("limit") limit?: string) {
     const limitValue = this.clampLimit(limit, 10, 30);
@@ -839,108 +972,169 @@ export class AppController {
 
   @UseGuards(JwtAuthGuard)
   @Get("dashboard/content/hashtags")
-  async contentHashtags() {
-    const videos = await this.videos.find().select("awemeId hashtags playCount engagementRate").lean();
-    const leadCounts = await this.leadCountsFor(videos.map((video) => video.awemeId));
+  async contentHashtags(@Query("username") username?: string) {
+    const filter = username ? { authorUsername: normalizeTikTokUsername(username) } : {};
+    const videos = await this.videos.find(filter).select("awemeId hashtags playCount engagementRate").lean();
+    const awemeIds = videos.map((video) => video.awemeId);
+    const [commentCounts, leadCounts] = await Promise.all([
+      this.commentCountsFor(awemeIds),
+      this.leadCountsFor(awemeIds)
+    ]);
     const buckets = new Map<string, any>();
     for (const video of videos) {
       const tags = Array.isArray(video.hashtags) ? video.hashtags : [];
       for (const rawTag of tags) {
         const tag = String(rawTag).toLowerCase();
-        const bucket = buckets.get(tag) ?? { key: tag, label: `#${tag}`, videos: 0, views: 0, engagementSum: 0, leads: 0 };
+        const bucket = buckets.get(tag) ?? { key: tag, label: `#${tag}`, videos: 0, views: 0, engagementSum: 0, comments: 0, leads: 0, attribution: "multi_touch" };
         bucket.videos += 1;
         bucket.views += Number(video.playCount ?? 0);
         bucket.engagementSum += Number(video.engagementRate ?? 0);
+        bucket.comments += commentCounts.get(video.awemeId) ?? 0;
         bucket.leads += leadCounts.get(video.awemeId) ?? 0;
         buckets.set(tag, bucket);
       }
     }
     return Array.from(buckets.values())
-      .map((bucket) => ({ ...bucket, avgEngagementRate: this.ratio(bucket.engagementSum, bucket.videos), leadRate: this.ratio(bucket.leads, bucket.videos) }))
+      .map((bucket) => ({
+        ...bucket,
+        avgEngagementRate: this.ratio(bucket.engagementSum, bucket.videos),
+        leadRate: calcLeadRate(bucket.leads, bucket.comments),
+        leadsPerVideo: this.ratio(bucket.leads, bucket.videos)
+      }))
       .sort((a, b) => (b.views + b.leads * 5000) - (a.views + a.leads * 5000))
       .slice(0, 100);
   }
 
   @UseGuards(JwtAuthGuard)
   @Get("dashboard/content/golden-hours")
-  async goldenHours() {
-    const videos = await this.videos.find({ createTime: { $exists: true, $gt: 0 } }).select("awemeId createTime playCount engagementRate").lean();
-    const leadCounts = await this.leadCountsFor(videos.map((video) => video.awemeId));
+  async goldenHours(@Query("username") username?: string) {
+    const filter = username ? { authorUsername: normalizeTikTokUsername(username) } : {};
+    const videos = await this.videos.find({ ...filter, createTime: { $exists: true, $gt: 0 } }).select("awemeId createTime playCount engagementRate").lean();
+    const awemeIds = videos.map((video) => video.awemeId);
+    const [commentCounts, leadCounts] = await Promise.all([
+      this.commentCountsFor(awemeIds),
+      this.leadCountsFor(awemeIds)
+    ]);
     const buckets = new Map<number, any>();
     for (const video of videos) {
       const hour = this.hourInTimezone(Number(video.createTime) * 1000, config.defaultTimezone);
-      const bucket = buckets.get(hour) ?? { hour, videos: 0, views: 0, engagementSum: 0, leads: 0 };
+      const bucket = buckets.get(hour) ?? { hour, videos: 0, views: 0, engagementSum: 0, comments: 0, leads: 0 };
       bucket.videos += 1;
       bucket.views += Number(video.playCount ?? 0);
       bucket.engagementSum += Number(video.engagementRate ?? 0);
+      bucket.comments += commentCounts.get(video.awemeId) ?? 0;
       bucket.leads += leadCounts.get(video.awemeId) ?? 0;
       buckets.set(hour, bucket);
     }
     return Array.from({ length: 24 }, (_, hour) => {
-      const bucket = buckets.get(hour) ?? { hour, videos: 0, views: 0, engagementSum: 0, leads: 0 };
+      const bucket = buckets.get(hour) ?? { hour, videos: 0, views: 0, engagementSum: 0, comments: 0, leads: 0 };
+      const avgViews = this.ratio(bucket.views, bucket.videos);
+      const avgEngagementRate = this.ratio(bucket.engagementSum, bucket.videos);
+      const leadsPerVideo = this.ratio(bucket.leads, bucket.videos);
+      const reliable = bucket.videos >= 5;
       return {
         hour,
         label: `${String(hour).padStart(2, "0")}:00`,
         videos: bucket.videos,
-        avgViews: this.ratio(bucket.views, bucket.videos),
-        avgEngagementRate: this.ratio(bucket.engagementSum, bucket.videos),
+        avgViews,
+        avgEngagementRate,
+        comments: bucket.comments,
         leadCount: bucket.leads,
-        lowSample: bucket.videos < 5
+        leads: bucket.leads,
+        leadRate: calcLeadRate(bucket.leads, bucket.comments),
+        leadsPerVideo,
+        reliable,
+        lowSample: !reliable,
+        score: avgEngagementRate * 100_000 + avgViews + leadsPerVideo * 5000
       };
-    }).sort((a, b) => b.avgEngagementRate - a.avgEngagementRate);
+    }).sort((a, b) => Number(b.reliable) - Number(a.reliable) || b.score - a.score);
   }
 
   @UseGuards(JwtAuthGuard)
-  @Get("dashboard/strategy")
-  async strategyInsights() {
-    const [competitors, totalComments, totalLeads, videos] = await Promise.all([
-      this.competitors.find({ active: true }).lean(),
-      this.comments.countDocuments(),
-      this.comments.countDocuments({ isLead: true }),
-      this.videos.find().sort({ playCount: -1 }).limit(1000).lean()
+  @Get("dashboard/profiles/:username/intelligence")
+  async dashboardProfileIntelligence(@Param("username") username: string, @Query("days") days?: string) {
+    const normalized = normalizeTikTokUsername(username);
+    const daysLimit = this.clampDays(days, 90, 180);
+    const sinceDate = new Date(Date.now() - daysLimit * 24 * 60 * 60 * 1000);
+    const sinceTimestamp = Math.floor(sinceDate.getTime() / 1000);
+
+    const [competitors, profileVideos] = await Promise.all([
+      this.competitors.find({ active: true }).select("username").lean(),
+      this.videos.find({ authorUsername: normalized, $or: [{ createTime: { $gte: sinceTimestamp } }, { createTime: { $exists: false } }] }).lean()
     ]);
-    const awemeIds = videos.map((video) => video.awemeId).filter(Boolean);
-    const [analyses, commentCounts, leadCounts, intentCounts, sentimentCounts] = await Promise.all([
+
+    const activeCompetitorUsernames = competitors.map((competitor: any) => normalizeTikTokUsername(competitor.username)).filter(Boolean);
+    const benchmarkUsernames = activeCompetitorUsernames.filter((competitorUsername) => competitorUsername !== normalized);
+    const benchmarkScope = benchmarkUsernames.length ? benchmarkUsernames : activeCompetitorUsernames;
+    const benchmarkVideoFilter: Record<string, any> = {
+      authorUsername: { $in: benchmarkScope },
+      $or: [{ createTime: { $gte: sinceTimestamp } }, { createTime: { $exists: false } }]
+    };
+    const awemeIds = profileVideos.map((v) => v.awemeId).filter(Boolean);
+
+    const [
+      analyses,
+      commentCounts,
+      leadCounts,
+      intentCounts,
+      sentimentCounts,
+      leadScoreBuckets,
+      responseTimeData,
+      benchmarkVideos
+    ] = await Promise.all([
       this.analyses.find({ awemeId: { $in: awemeIds } }).lean(),
+      this.comments.aggregate([{ $match: { awemeId: { $in: awemeIds } } }, { $group: { _id: "$awemeId", count: { $sum: 1 } } }]),
+      this.comments.aggregate([{ $match: { awemeId: { $in: awemeIds }, isLead: true } }, { $group: { _id: "$awemeId", count: { $sum: 1 } } }]),
       this.comments.aggregate([
-        { $match: { awemeId: { $in: awemeIds } } },
-        { $group: { _id: "$awemeId", count: { $sum: 1 } } }
+        { $match: { awemeId: { $in: awemeIds }, isLead: true } },
+        { $group: { _id: { $ifNull: ["$intent", "OTHER"] }, count: { $sum: 1 } } },
+        { $sort: { count: -1 } }
+      ]),
+      this.comments.aggregate([
+        { $match: { awemeId: { $in: awemeIds }, isReply: false } },
+        { $group: { _id: { $ifNull: ["$sentiment", "NEUTRAL"] }, count: { $sum: 1 } } }
       ]),
       this.comments.aggregate([
         { $match: { awemeId: { $in: awemeIds }, isLead: true } },
-        { $group: { _id: "$awemeId", count: { $sum: 1 } } }
+        {
+          $group: {
+            _id: {
+              $cond: [{ $gte: ["$leadScore", 70] }, "HOT", { $cond: [{ $gte: ["$leadScore", 40] }, "WARM", "COLD"] }]
+            },
+            count: { $sum: 1 }
+          }
+        }
       ]),
       this.comments.aggregate([
-        { $match: { isLead: true } },
-        { $group: { _id: { $ifNull: ["$intent", "OTHER"] }, count: { $sum: 1 } } },
-        { $sort: { count: -1 } },
-        { $limit: 8 }
+        { $match: { awemeId: { $in: awemeIds }, authorReplied: true, responseTimeSeconds: { $exists: true, $gt: 0 } } },
+        {
+          $group: {
+            _id: null,
+            avgResponseTime: { $avg: "$responseTimeSeconds" },
+            minResponseTime: { $min: "$responseTimeSeconds" },
+            maxResponseTime: { $max: "$responseTimeSeconds" },
+            count: { $sum: 1 }
+          }
+        }
       ]),
-      this.comments.aggregate([
-        { $group: { _id: { $ifNull: ["$sentiment", "NEUTRAL"] }, count: { $sum: 1 } } }
-      ])
+      benchmarkScope.length ? this.videos.find(benchmarkVideoFilter).select("awemeId authorUsername hashtags createTime playCount engagementRate commentCount").lean() : Promise.resolve([])
     ]);
 
-    const analysisByAwemeId = new Map(analyses.map((analysis) => [analysis.awemeId, analysis]));
-    const commentsByAwemeId = new Map(commentCounts.map((item: any) => [item._id, Number(item.count ?? 0)]));
-    const leadsByAwemeId = new Map(leadCounts.map((item: any) => [item._id, Number(item.count ?? 0)]));
-    const competitorByUsername = new Map(competitors.map((competitor: any) => [competitor.username, competitor]));
-    const competitorBuckets = new Map<string, StrategyBucket>();
+    const analysisByAwemeId = new Map(analyses.map((a) => [a.awemeId, a]));
+    const commentsByAwemeId = new Map(commentCounts.map((i: any) => [i._id, Number(i.count ?? 0)]));
+    const leadsByAwemeId = new Map(leadCounts.map((i: any) => [i._id, Number(i.count ?? 0)]));
+
     const pillarBuckets = new Map<string, StrategyBucket>();
     const serviceBuckets = new Map<string, StrategyBucket>();
-    const riskVideos: any[] = [];
+    const hashtagBuckets = new Map<string, any>();
+    const goldenHourBuckets = new Map<number, any>();
 
-    for (const video of videos) {
+    for (const video of profileVideos) {
       const analysis: any = analysisByAwemeId.get(video.awemeId);
       const comments = commentsByAwemeId.get(video.awemeId) ?? 0;
       const leads = leadsByAwemeId.get(video.awemeId) ?? 0;
       const views = Number(video.playCount ?? 0);
-      const riskMentions = Array.isArray(analysis?.riskKeywords) ? analysis.riskKeywords.length : 0;
-      const sample = this.shortText(video.desc ?? video.awemeId, 120);
-      const common = { video, comments, leads, views, riskMentions, sample };
-
-      const author = normalizeTikTokUsername(video.authorUsername ?? "unknown");
-      this.addStrategyBucket(competitorBuckets, author, competitorByUsername.get(author)?.displayName || `@${author}`, common);
+      const common = { video, comments, leads, views, riskMentions: 0, sample: "" };
 
       const pillar = String(analysis?.contentPillar ?? "UNCLASSIFIED");
       this.addStrategyBucket(pillarBuckets, pillar, this.strategyPillarLabel(pillar), common);
@@ -948,83 +1142,142 @@ export class AppController {
       const services = Array.isArray(analysis?.services) && analysis.services.length ? analysis.services : ["UNCLASSIFIED"];
       for (const service of services) this.addStrategyBucket(serviceBuckets, String(service), this.strategyServiceLabel(String(service)), common);
 
-      if (riskMentions > 0) {
-        riskVideos.push({
-          awemeId: video.awemeId,
-          authorUsername: video.authorUsername,
-          desc: sample,
-          playCount: views,
-          riskKeywords: analysis.riskKeywords ?? []
-        });
+      const tags = Array.isArray(video.hashtags) ? video.hashtags : [];
+      for (const tag of tags) {
+        const t = String(tag).toLowerCase();
+        const b = hashtagBuckets.get(t) ?? { key: t, label: `#${t}`, videos: 0, views: 0, engagementSum: 0, comments: 0, leads: 0, attribution: "multi_touch" };
+        b.videos += 1;
+        b.views += views;
+        b.engagementSum += Number(video.engagementRate ?? 0);
+        b.comments += comments;
+        b.leads += leads;
+        hashtagBuckets.set(t, b);
+      }
+
+      if (video.createTime) {
+        const hour = this.hourInTimezone(Number(video.createTime) * 1000, config.defaultTimezone);
+        const b = goldenHourBuckets.get(hour) ?? { hour, videos: 0, views: 0, engagementSum: 0, comments: 0, leads: 0 };
+        b.videos += 1;
+        b.views += views;
+        b.engagementSum += Number(video.engagementRate ?? 0);
+        b.comments += comments;
+        b.leads += leads;
+        goldenHourBuckets.set(hour, b);
       }
     }
 
-    const totalViews = videos.reduce((sum, video) => sum + Number(video.playCount ?? 0), 0);
-    const topCompetitors = this.strategyBucketRows(competitorBuckets, totalViews).slice(0, 8);
-    const contentPillars = this.strategyBucketRows(pillarBuckets, totalViews).slice(0, 8);
-    const serviceDemand = this.strategyBucketRows(serviceBuckets, totalViews).slice(0, 10);
-    const topVideos = videos.slice(0, 8).map((video) => ({
-      awemeId: video.awemeId,
-      authorUsername: video.authorUsername,
-      desc: this.shortText(video.desc ?? video.awemeId, 140),
-      playCount: Number(video.playCount ?? 0),
-      engagementRate: Number(video.engagementRate ?? 0),
-      leads: leadsByAwemeId.get(video.awemeId) ?? 0,
-      pillar: analysisByAwemeId.get(video.awemeId)?.contentPillar ?? "UNCLASSIFIED"
-    }));
-    const topLeadIntents = intentCounts.map((item: any) => ({
-      intent: item._id,
-      label: this.strategyIntentLabel(item._id),
-      count: Number(item.count ?? 0),
-      share: this.ratio(Number(item.count ?? 0), totalLeads)
-    }));
-    const sentimentMix = sentimentCounts.map((item: any) => ({
-      sentiment: item._id,
-      count: Number(item.count ?? 0),
-      share: this.ratio(Number(item.count ?? 0), totalComments)
-    }));
-    const recommendations = this.strategyRecommendations({
-      totalVideos: videos.length,
-      totalComments,
-      totalLeads,
-      topCompetitors,
-      contentPillars,
-      serviceDemand,
-      topLeadIntents,
-      riskVideos
-    });
+    const totalProfileViews = profileVideos.reduce((sum, v) => sum + Number(v.playCount ?? 0), 0);
+    const totalProfileLeads = profileVideos.reduce((sum, v) => sum + (leadsByAwemeId.get(v.awemeId) ?? 0), 0);
+    const totalProfileComments = profileVideos.reduce((sum, v) => sum + (commentsByAwemeId.get(v.awemeId) ?? 0), 0);
 
-    const strategyPayload = {
-      generatedAt: new Date(),
-      dataQuality: {
-        competitors: competitors.length,
-        videos: videos.length,
-        analyzedVideos: analyses.length,
-        comments: totalComments,
-        leadComments: totalLeads,
-        analysisCoverage: this.ratio(analyses.length, videos.length)
-      },
-      marketPosition: {
-        totalViews,
-        leader: topCompetitors[0] ?? null,
-        shareOfVoice: topCompetitors
-      },
-      contentPillars,
-      serviceDemand,
-      audienceSignals: {
-        leadRate: calcLeadRate(totalLeads, totalComments),
-        topLeadIntents,
-        sentimentMix
-      },
-      risks: riskVideos.slice(0, 8),
-      opportunities: recommendations.opportunities,
-      recommendedStrategy: recommendations.strategy,
-      topVideos
-    };
+    const benchmark = await this.profileBenchmarkRows(benchmarkVideos);
+    const benchmarkPillarMap = new Map(benchmark.contentPillars.map((item: any) => [item.key, item]));
+    const benchmarkServiceMap = new Map(benchmark.serviceDemand.map((item: any) => [item.key, item]));
+
+    const warnings: string[] = [];
+    if (profileVideos.length < 5) warnings.push("LOW_VIDEO_SAMPLE");
+    if (totalProfileComments < 30) warnings.push("LOW_COMMENT_SAMPLE");
+    if (this.ratio(analyses.length, profileVideos.length) < 0.8) warnings.push("LOW_ANALYSIS_COVERAGE");
+    if (!goldenHourBuckets.size || Array.from(goldenHourBuckets.values()).every((b) => b.videos < 5)) warnings.push("LOW_GOLDEN_HOUR_SAMPLE");
+
     return {
-      ...strategyPayload,
-      aiBrief: await this.generateAiStrategyBrief(strategyPayload)
+      username: normalized,
+      days: daysLimit,
+      timezone: config.defaultTimezone,
+      benchmark: {
+        activeCompetitors: activeCompetitorUsernames.length,
+        comparedUsernames: benchmarkScope,
+        videos: benchmarkVideos.length
+      },
+      dataCoverage: {
+        videos: profileVideos.length,
+        analyzedVideos: analyses.length,
+        comments: totalProfileComments,
+        leads: totalProfileLeads,
+        latestVideoAt: this.maxDate(profileVideos.map((v) => v.createTime ? v.createTime * 1000 : 0)),
+        analysisCoverage: this.ratio(analyses.length, profileVideos.length),
+        warnings
+      },
+      contentPillars: this.strategyBucketRows(pillarBuckets, totalProfileViews).map((row) => ({
+        ...row,
+        benchmarkAvgER: benchmarkPillarMap.get(row.key)?.avgEngagementRate ?? 0
+      })),
+      serviceDemand: this.strategyBucketRows(serviceBuckets, totalProfileViews).map((row) => ({
+        ...row,
+        benchmarkRank: benchmarkServiceMap.get(row.key)?.rank ?? null,
+        benchmarkAvgER: benchmarkServiceMap.get(row.key)?.avgEngagementRate ?? 0,
+        benchmarkLeadRate: benchmarkServiceMap.get(row.key)?.leadRate ?? 0,
+        benchmarkSignal: benchmarkServiceMap.get(row.key)
+          ? (row.avgEngagementRate >= Number(benchmarkServiceMap.get(row.key)?.avgEngagementRate ?? 0) || row.leadRate >= Number(benchmarkServiceMap.get(row.key)?.leadRate ?? 0) ? "ABOVE_MARKET" : "BELOW_MARKET")
+          : "NO_MARKET_DATA"
+      })),
+      hashtags: Array.from(hashtagBuckets.values())
+        .map((b) => ({
+          ...b,
+          avgEngagementRate: this.ratio(b.engagementSum, b.videos),
+          leadRate: calcLeadRate(b.leads, b.comments),
+          leadsPerVideo: this.ratio(b.leads, b.videos)
+        }))
+        .sort((a, b) => (b.views + b.leads * 5000) - (a.views + a.leads * 5000))
+        .slice(0, 20),
+      goldenHours: Array.from({ length: 24 }, (_, hour) => {
+        const b = goldenHourBuckets.get(hour) ?? { hour, videos: 0, views: 0, engagementSum: 0, comments: 0, leads: 0 };
+        const avgViews = this.ratio(b.views, b.videos);
+        const avgEngagementRate = this.ratio(b.engagementSum, b.videos);
+        const leadsPerVideo = this.ratio(b.leads, b.videos);
+        const reliable = b.videos >= 5;
+        return {
+          hour,
+          label: `${String(hour).padStart(2, "0")}:00`,
+          videos: b.videos,
+          avgViews,
+          avgEngagementRate,
+          comments: b.comments,
+          leads: b.leads,
+          leadRate: calcLeadRate(b.leads, b.comments),
+          leadsPerVideo,
+          reliable,
+          lowSample: !reliable,
+          score: avgEngagementRate * 100_000 + avgViews + leadsPerVideo * 5000
+        };
+      }).sort((a, b) => Number(b.reliable) - Number(a.reliable) || b.score - a.score),
+      audienceSignals: {
+        leadIntentMix: intentCounts.map((i: any) => ({
+          intent: i._id,
+          label: this.strategyIntentLabel(i._id),
+          count: i.count,
+          share: this.ratio(i.count, totalProfileLeads)
+        })),
+        sentimentMix: sentimentCounts.map((s: any) => ({
+          sentiment: s._id,
+          count: s.count,
+          share: this.ratio(s.count, totalProfileComments)
+        })),
+        leadScoreBuckets: leadScoreBuckets.map((b: any) => ({
+          bucket: b._id,
+          count: b.count,
+          share: this.ratio(b.count, totalProfileLeads)
+        })),
+        responseTime: responseTimeData[0] ? {
+          avgSeconds: Math.round(responseTimeData[0].avgResponseTime),
+          minSeconds: Math.round(responseTimeData[0].minResponseTime),
+          maxSeconds: Math.round(responseTimeData[0].maxResponseTime),
+          count: responseTimeData[0].count
+        } : null
+      }
     };
+  }
+
+  @UseGuards(JwtAuthGuard)
+  @Get("dashboard/strategy")
+  async strategyInsights(@Query() query: any) {
+    return this.strategyAnalytics.getStrategy(query);
+  }
+
+  @UseGuards(JwtAuthGuard)
+  @Post("dashboard/strategy/ai/run")
+  async runStrategyAi(@Body() body: any, @Query() query: any) {
+    return this.strategyAnalytics.runAi({ ...query, ...body });
   }
 
   private authorizeVideoFileRequest(req: any, queryToken?: string) {
@@ -1038,16 +1291,18 @@ export class AppController {
     }
   }
 
-  private async contentBuckets(kind: "contentPillar" | "services") {
+  private async contentBuckets(kind: "contentPillar" | "services", username?: string) {
+    const filter = username ? { authorUsername: normalizeTikTokUsername(username) } : {};
     const [analyses, videos] = await Promise.all([
-      this.analyses.find().lean(),
-      this.videos.find().select("awemeId playCount engagementRate commentCount").lean()
+      this.analyses.find(username ? { awemeId: { $in: await this.videos.distinct("awemeId", filter) } } : {}).lean(),
+      this.videos.find(filter).select("awemeId playCount engagementRate commentCount").lean()
     ]);
     const videoByAwemeId = new Map(videos.map((video) => [video.awemeId, video]));
     const leadCounts = await this.leadCountsFor(videos.map((video) => video.awemeId));
     const buckets = new Map<string, any>();
     for (const analysis of analyses) {
       const video: any = videoByAwemeId.get(analysis.awemeId);
+      if (username && !video) continue;
       const keys = kind === "services"
         ? (Array.isArray(analysis.services) && analysis.services.length ? analysis.services : ["UNCLASSIFIED"])
         : [analysis.contentPillar ?? "UNCLASSIFIED"];
@@ -1068,9 +1323,55 @@ export class AppController {
       .sort((a, b) => (b.views + b.leads * 5000) - (a.views + a.leads * 5000));
   }
 
+  private async profileBenchmarkRows(videos: any[]) {
+    const awemeIds = videos.map((video) => video.awemeId).filter(Boolean);
+    if (!awemeIds.length) return { contentPillars: [], serviceDemand: [] };
+    const [analyses, commentCounts, leadCounts] = await Promise.all([
+      this.analyses.find({ awemeId: { $in: awemeIds } }).lean(),
+      this.comments.aggregate([
+        { $match: { awemeId: { $in: awemeIds } } },
+        { $group: { _id: "$awemeId", count: { $sum: 1 } } }
+      ]),
+      this.leadCountsFor(awemeIds)
+    ]);
+    const analysisByAwemeId = new Map(analyses.map((analysis) => [analysis.awemeId, analysis]));
+    const commentsByAwemeId = new Map(commentCounts.map((item: any) => [item._id, Number(item.count ?? 0)]));
+    const pillarBuckets = new Map<string, StrategyBucket>();
+    const serviceBuckets = new Map<string, StrategyBucket>();
+
+    for (const video of videos) {
+      const analysis: any = analysisByAwemeId.get(video.awemeId);
+      const comments = commentsByAwemeId.get(video.awemeId) ?? 0;
+      const leads = leadCounts.get(video.awemeId) ?? 0;
+      const views = Number(video.playCount ?? 0);
+      const common = { video, comments, leads, views, riskMentions: 0, sample: "" };
+
+      const pillar = String(analysis?.contentPillar ?? "UNCLASSIFIED");
+      this.addStrategyBucket(pillarBuckets, pillar, this.strategyPillarLabel(pillar), common);
+
+      const services = Array.isArray(analysis?.services) && analysis.services.length ? analysis.services : ["UNCLASSIFIED"];
+      for (const service of services) this.addStrategyBucket(serviceBuckets, String(service), this.strategyServiceLabel(String(service)), common);
+    }
+
+    const totalViews = videos.reduce((sum, video) => sum + Number(video.playCount ?? 0), 0);
+    const withRank = (rows: any[]) => rows.map((row, index) => ({ ...row, rank: index + 1 }));
+    return {
+      contentPillars: withRank(this.strategyBucketRows(pillarBuckets, totalViews)),
+      serviceDemand: withRank(this.strategyBucketRows(serviceBuckets, totalViews))
+    };
+  }
+
   private async leadCountsFor(awemeIds: string[]) {
     const rows = await this.comments.aggregate([
       { $match: { awemeId: { $in: awemeIds }, isLead: true } },
+      { $group: { _id: "$awemeId", count: { $sum: 1 } } }
+    ]);
+    return new Map(rows.map((item: any) => [item._id, Number(item.count ?? 0)]));
+  }
+
+  private async commentCountsFor(awemeIds: string[]) {
+    const rows = await this.comments.aggregate([
+      { $match: { awemeId: { $in: awemeIds } } },
       { $group: { _id: "$awemeId", count: { $sum: 1 } } }
     ]);
     return new Map(rows.map((item: any) => [item._id, Number(item.count ?? 0)]));
@@ -1096,6 +1397,36 @@ export class AppController {
       filter.awemeId = { $in: awemeIds };
     }
     return filter;
+  }
+
+  private async computeChannelFingerprint(username: string): Promise<string> {
+    const awemeIds = await this.videos.distinct("awemeId", { authorUsername: username });
+    const [profile, latestSnapshot, latestVideo, latestComment, latestAnalysis, videosCount, commentsCount, leadsCount, analyzedVideosCount] = await Promise.all([
+      this.profiles.findOne({ username }).select("crawledStats").lean() as Promise<any>,
+      this.snapshots.findOne({ username }).sort({ snapshotAt: -1 }).select("snapshotAt").lean() as Promise<any>,
+      this.videos.findOne({ authorUsername: username }).sort({ crawledAt: -1, createTime: -1 }).select("crawledAt createTime").lean() as Promise<any>,
+      this.comments.findOne({ awemeId: { $in: awemeIds } }).sort({ crawledAt: -1, createTime: -1 }).select("crawledAt createTime").lean() as Promise<any>,
+      this.analyses.findOne({ awemeId: { $in: awemeIds } }).sort({ processedAt: -1 }).select("processedAt").lean() as Promise<any>,
+      this.videos.countDocuments({ authorUsername: username }),
+      this.comments.countDocuments({ awemeId: { $in: awemeIds } }),
+      this.comments.countDocuments({ isLead: true, awemeId: { $in: awemeIds } }),
+      this.analyses.countDocuments({ awemeId: { $in: awemeIds } })
+    ]);
+    const stats = profile?.crawledStats ?? {};
+    const fp = {
+      latestSnapshotAt: latestSnapshot?.snapshotAt?.toISOString?.() ?? "",
+      latestVideoCrawledAt: stats.lastVideoCrawledAt?.toISOString?.() ?? "",
+      latestVideoAt: latestVideo?.crawledAt?.toISOString?.() ?? latestVideo?.createTime ?? "",
+      latestCommentCrawledAt: stats.lastCommentCrawledAt?.toISOString?.() ?? "",
+      latestCommentAt: latestComment?.crawledAt?.toISOString?.() ?? latestComment?.createTime ?? "",
+      latestAnalysisAt: latestAnalysis?.processedAt?.toISOString?.() ?? "",
+      videosCount,
+      commentsCount,
+      leadsCount,
+      analyzedVideosCount,
+      promptVersion: CHANNEL_ANALYTICS_PROMPT_VERSION
+    };
+    return createHash("sha256").update(JSON.stringify(fp)).digest("hex").slice(0, 16);
   }
 
   private csvCell(value: unknown) {

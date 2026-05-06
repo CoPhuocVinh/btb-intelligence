@@ -11,5 +11,8 @@ export {
   TikTokVideoAnalysisSchema,
   TikTokVideoSnapshotSchema,
   TikTokVideoSchema,
+  TikTokChannelAnalysisSchema,
+  TikTokStrategyAnalysisSchema,
+  TikTokStrategySnapshotSchema,
   UserSchema
 } from "../../api/src/schemas";

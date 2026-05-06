@@ -30,6 +30,8 @@ services:
       MARKET_AI_BASE_URL: ${MARKET_AI_BASE_URL:-http://host.docker.internal:20128/v1}
       MARKET_AI_API_KEY: ${MARKET_AI_API_KEY:-}
       MARKET_AI_MODEL: ${MARKET_AI_MODEL:-cx/gpt-5.4-mini}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-http://host.docker.internal:20128/v1}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       DEFAULT_TIMEZONE: Asia/Ho_Chi_Minh
       MONITOR_DEFAULT_CADENCE_MINUTES: 60
       MONITOR_DEFAULT_BOOTSTRAP_VIDEO_LIMIT: 20
@@ -72,7 +74,11 @@ services:
       MONITOR_MAX_CONSECUTIVE_FAILURES: 3
       VIDEO_SNAPSHOT_RETENTION_DAYS: 30
       FULL_CRAWL_DOM_PRUNE_ENABLED: "true"
-      OPENAI_API_KEY: ""
+      MARKET_AI_BASE_URL: ${MARKET_AI_BASE_URL:-http://host.docker.internal:20128/v1}
+      MARKET_AI_API_KEY: ${MARKET_AI_API_KEY:-}
+      MARKET_AI_MODEL: ${MARKET_AI_MODEL:-cx/gpt-5.4-mini}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-http://host.docker.internal:20128/v1}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
     volumes:
       - ./data/profiles:/app/data/profiles
       - ./data/videos:/app/data/videos
